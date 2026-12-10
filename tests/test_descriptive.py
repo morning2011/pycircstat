@@ -552,6 +552,106 @@ def test_moment_7():
 #---------------------
 
 
+def test_moment_weighted_normalization():
+    """circ.moment: frequency counts, fractional weights and expanded
+    observations share one normalized weighting semantics."""
+    angles = np.array([0.0, np.pi / 2, np.pi, 3 * np.pi / 2])
+    w = np.array([10.0, 20.0, 30.0, 40.0])
+    expanded = np.repeat(angles, w.astype(int))
+
+    m_binned = pycircstat.moment(angles, w=w)
+    m_expanded = pycircstat.moment(expanded)
+    m_fractional = pycircstat.moment(angles, w=w / 7.3)
+    assert_allclose(m_binned, m_expanded, atol=1e-10)
+    assert_allclose(m_binned, m_fractional, atol=1e-10)
+
+    c_binned = pycircstat.moment(angles, w=w, cent=True)
+    c_expanded = pycircstat.moment(expanded, cent=True)
+    c_fractional = pycircstat.moment(angles, w=w / 7.3, cent=True)
+    assert_allclose(c_binned, c_expanded, atol=1e-10)
+    assert_allclose(c_binned, c_fractional, atol=1e-10)
+
+
+def test_moment_weighted_inside_unit_circle():
+    """circ.moment: weighted moments must never leave the unit circle."""
+    rng = np.random.RandomState(0)
+    for _ in range(100):
+        n = rng.randint(2, 30)
+        alpha = rng.uniform(0, 2 * np.pi, size=n)
+        w = rng.uniform(0.1, 100, size=n)
+        for cent in (False, True):
+            for p in (1, 2, 3):
+                mp = pycircstat.moment(alpha, p=p, w=w, cent=cent)
+                assert_true(np.abs(mp) <= 1.0 + 1e-12)
+
+
+def test_moment_weight_scale_invariance():
+    """circ.moment: observations added in equal proportion do not change
+    the moment, i.e. multiplying all weights by a common factor is a
+    no-op."""
+    rng = np.random.RandomState(1)
+    alpha = rng.uniform(0, 2 * np.pi, size=15)
+    w = rng.uniform(0.5, 9, size=15)
+    for factor in (0.37, 2.5, 100.0, 1234.5):
+        for cent in (False, True):
+            for p in (1, 2):
+                assert_allclose(
+                    pycircstat.moment(alpha, p=p, w=w * factor, cent=cent),
+                    pycircstat.moment(alpha, p=p, w=w, cent=cent),
+                    atol=1e-10)
+
+
+def test_moment_reference_direction_covariance():
+    """circ.moment: shifting the reference direction by delta rotates the
+    non-central p-th moment by exp(i*p*delta), while the central moment is
+    invariant under such a shift."""
+    rng = np.random.RandomState(2)
+    alpha = rng.uniform(0, 2 * np.pi, size=20)
+    w = rng.uniform(0.1, 10, size=20)
+    delta = 0.91
+    for p in (1, 2, 3, 4):
+        m0 = pycircstat.moment(alpha, p=p, w=w)
+        m1 = pycircstat.moment(alpha + delta, p=p, w=w)
+        assert_allclose(m1, np.exp(1j * p * delta) * m0, atol=1e-10)
+        c0 = pycircstat.moment(alpha, p=p, w=w, cent=True)
+        c1 = pycircstat.moment(alpha + delta, p=p, w=w, cent=True)
+        assert_allclose(c1, c0, atol=1e-10)
+
+
+def test_moment_weighted_nd_shape_and_values():
+    """circ.moment: weighted statistics along an axis keep the shape of the
+    remaining dimensions and match independent 1-D computations."""
+    rng = np.random.RandomState(3)
+    data = rng.uniform(0, 2 * np.pi, size=(2, 3, 5))
+    w = rng.uniform(0.5, 5, size=data.shape)
+    for cent in (False, True):
+        mp = pycircstat.moment(data, w=w, axis=0, cent=cent)
+        assert_equal(mp.shape, data.shape[1:])
+        reference = np.array(
+            [[pycircstat.moment(data[:, i, j], w=w[:, i, j], cent=cent)
+              for j in range(5)] for i in range(3)])
+        assert_allclose(mp, reference, atol=1e-10)
+
+
+def test_moment_weighted_complex_error():
+    """circ.moment: complex error against the direct weighted formula stays
+    below 1e-10 for both central and non-central moments."""
+    rng = np.random.RandomState(4)
+    alpha = rng.uniform(0, 2 * np.pi, size=20)
+    w = rng.uniform(0.1, 10, size=20)
+
+    reference = np.sum(w * np.exp(1j * 3 * alpha)) / np.sum(w)
+    assert_allclose(pycircstat.moment(alpha, p=3, w=w), reference,
+                    atol=1e-10)
+
+    theta = np.angle(np.sum(w * np.exp(1j * alpha)) / np.sum(w))
+    centered = (alpha - theta + np.pi) % (2 * np.pi) - np.pi
+    reference_central = np.sum(w * np.exp(1j * 2 * centered)) / np.sum(w)
+    assert_allclose(pycircstat.moment(alpha, p=2, w=w, cent=True),
+                    reference_central, atol=1e-10)
+#---------------------
+
+
 def test_skewness_basic():
     """ circ.skewness: test basic call... """
     data = np.array([1.80044838, 2.02938314, 1.03534016, 4.84225057,

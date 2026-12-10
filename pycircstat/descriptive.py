@@ -690,10 +690,11 @@ def moment(alpha, p=1, cent=False,
         theta2 = np.tile(theta, (alpha.shape[0],) + len(theta.shape) * (1,))
         alpha = cdiff(alpha, theta2)
 
-    n = alpha.shape[axis]
-    cbar = np.sum(np.cos(p * alpha) * w, axis) / n
-    sbar = np.sum(np.sin(p * alpha) * w, axis) / n
-    mp = cbar + 1j * sbar
+    # normalize by the total weight instead of the number of bins so that
+    # discrete frequency counts and fractional weights share the same
+    # semantics and the moment is always confined to the unit circle
+    wsum = np.sum(w, axis=axis)
+    mp = np.sum(w * np.exp(1j * p * alpha), axis=axis) / wsum
 
     return mp
 
