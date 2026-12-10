@@ -309,6 +309,128 @@ def test_mean_ci_1d():
     assert_allclose(mu, mu_tmp, rtol=1e-4)
 
 
+def _axial_opposite_cluster_data(theta=0.7, n=30, spread=0.03, seed=0):
+    """Two clusters at theta and theta+pi: axes are highly concentrated,
+    while the raw circular resultant nearly cancels out."""
+    rng = np.random.RandomState(seed)
+    return np.concatenate([theta + rng.normal(0, spread, n),
+                           theta + np.pi + rng.normal(0, spread, n)])
+
+
+def _axial_multimodal_data(p, theta=0.4, n=30, spread=0.03, seed=0):
+    """p clusters spaced by 2*pi/p: after the p-fold axial correction the
+    axes are highly concentrated, while the raw data are not."""
+    rng = np.random.RandomState(seed)
+    return np.concatenate([theta + k * 2 * np.pi / p
+                           + rng.normal(0, spread, n) for k in range(p)])
+
+
+def test_mean_ci_axial_opposite_clusters():
+    """Axial data with opposite orientations: the mean direction and the
+    confidence arc must both use the same axial period, so the highly
+    concentrated axes yield a valid and narrow interval."""
+    alpha = _axial_opposite_cluster_data()
+
+    # the raw circular data are unconcentrated, the doubled data are not
+    assert pycircstat.resultant_vector_length(alpha) < 0.1
+    assert pycircstat.resultant_vector_length(alpha, axial_correction=2) > 0.9
+
+    mu, ci = pycircstat.mean(alpha, ci=0.95, axial_correction=2)
+
+    # mean agrees with the mean on the axial scale
+    assert_allclose(pycircstat.cdiff(mu * 2, pycircstat.mean(2 * alpha)),
+                    0.0, atol=1e-12)
+
+    # the interval width agrees with the reference axial computation
+    t_ref = pycircstat.mean_ci_limits(2 * alpha, ci=0.95) / 2
+    assert_allclose(pycircstat.cdiff(ci.upper, mu), t_ref, atol=1e-12)
+    assert_allclose(pycircstat.cdiff(ci.lower, mu), -t_ref, atol=1e-12)
+
+    # public mean_ci_limits honors the same axial period
+    assert_allclose(
+        pycircstat.mean_ci_limits(alpha, ci=0.95, axial_correction=2),
+        t_ref, atol=1e-12)
+
+    # the interval is narrow compared to a full axial turn (pi)
+    assert t_ref < 0.01 * np.pi
+
+
+def test_mean_ci_axial_period_matches_mean():
+    """The confidence arc must be symmetric around the reported mean and
+    halve by the axial correction, independent of the number of modes."""
+    for p in (2, 3):
+        alpha = _axial_multimodal_data(p, seed=p)
+        mu, ci = pycircstat.mean(alpha, ci=0.9, axial_correction=p)
+        t_ref = pycircstat.mean_ci_limits(p * alpha, ci=0.9) / p
+        assert_allclose(pycircstat.cdiff(mu * p, pycircstat.mean(p * alpha)),
+                        0.0, atol=1e-12)
+        assert_allclose(pycircstat.cdiff(ci.upper, mu), t_ref, atol=1e-12)
+        assert_allclose(pycircstat.cdiff(ci.lower, mu), -t_ref, atol=1e-12)
+
+
+def test_mean_ci_axial_rotation_and_origin():
+    """Rotating all observations rotates the axial center by the same angle
+    and leaves the arc length unchanged; crossing the angle origin does not
+    alter the meaning of center and arc."""
+    alpha = _axial_opposite_cluster_data(theta=0.02, seed=7)  # crosses origin
+
+    mu0, ci0 = pycircstat.mean(alpha, ci=0.95, axial_correction=2)
+    arc0 = pycircstat.cdiff(ci0.upper, mu0)
+    assert_allclose(pycircstat.cdiff(ci0.lower, mu0), -arc0, atol=1e-12)
+
+    delta = 1.37
+    mu1, ci1 = pycircstat.mean(alpha + delta, ci=0.95, axial_correction=2)
+    arc1 = pycircstat.cdiff(ci1.upper, mu1)
+
+    assert_allclose(pycircstat.cdiff(mu1, mu0), delta, atol=1e-12)
+    assert_allclose(arc1, arc0, atol=1e-12)
+
+
+def test_mean_ci_axial_ambiguous_raises():
+    """When the axial data cannot be resolved into a common axis at all,
+    no definite narrow interval may be returned."""
+    alpha = np.random.RandomState(11).uniform(0, 2 * np.pi, 50)
+    with assert_raises(UserWarning):
+        pycircstat.mean(alpha, ci=0.95, axial_correction=2)
+
+
+def test_mean_ci_axial_counts_and_axis_conventions():
+    """Frequency counts and the statistics-axis convention are preserved:
+    binned counts yield the same axial interval as the expanded
+    observations, and nd inputs keep the shape of the remaining axes."""
+    rng = np.random.RandomState(3)
+    theta = 0.3
+    alpha = _axial_opposite_cluster_data(theta=theta, n=20, seed=3)
+    w = np.random.RandomState(1).randint(1, 6, alpha.shape).astype(float)
+    expanded = np.repeat(alpha, w.astype(int))
+
+    t_binned = pycircstat.mean_ci_limits(alpha, w=w, ci=0.9,
+                                         axial_correction=2)
+    t_expanded = pycircstat.mean_ci_limits(expanded, ci=0.9,
+                                           axial_correction=2)
+    assert_allclose(t_binned, t_expanded, atol=1e-12)
+
+    mu_binned, ci_binned = pycircstat.mean(alpha, w=w, ci=0.9,
+                                           axial_correction=2)
+    mu_expanded, ci_expanded = pycircstat.mean(expanded, ci=0.9,
+                                               axial_correction=2)
+    assert_allclose(pycircstat.cdiff(mu_binned, mu_expanded), 0.0, atol=1e-12)
+    assert_allclose(pycircstat.cdiff(ci_binned.lower, ci_expanded.lower),
+                    0.0, atol=1e-12)
+    assert_allclose(pycircstat.cdiff(ci_binned.upper, ci_expanded.upper),
+                    0.0, atol=1e-12)
+
+    data = np.vstack([_axial_opposite_cluster_data(theta=0.2, seed=4),
+                      _axial_opposite_cluster_data(theta=1.1, seed=5)])
+    mu, ci = pycircstat.mean(data, ci=0.9, axis=1, axial_correction=2)
+    assert_equal(mu.shape, (2,))
+    assert_equal(ci.lower.shape, (2,))
+    for i in range(2):
+        t_ref = pycircstat.mean_ci_limits(2 * data[i], ci=0.9) / 2
+        assert_allclose(pycircstat.cdiff(ci.upper[i], mu[i]), t_ref,
+                        atol=1e-12)
+
+
 def test_center():
     data = np.random.rand(1000) * 2 * np.pi
     try:

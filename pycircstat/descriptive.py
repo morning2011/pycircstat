@@ -211,6 +211,13 @@ def mean(alpha, w=None, ci=None, d=None, axis=None, axial_correction=1):
     :return: circular mean if ci=None, or circular mean as well as lower and
              upper confidence interval limits
 
+    If ``axial_correction`` is larger than one, the confidence limits are
+    computed on the same p-fold (axial) scale as the mean direction: the data
+    are unwrapped into the axial domain, the limits are obtained there and
+    scaled back by ``axial_correction``. This makes the confidence arc
+    meaningful for axial data, e.g. when the observations form two opposite
+    clusters that jointly indicate a single axis.
+
     Example:   ### TODO: fix this example. Imports are not clear ###
 
     >>> import numpy as np
@@ -229,13 +236,23 @@ def mean(alpha, w=None, ci=None, d=None, axis=None, axial_correction=1):
     if ci is None:
         return mu
     else:
-        if axial_correction > 1:  # TODO: implement CI for axial correction
-            warnings.warn("Axial correction ignored for confidence intervals.")
-        t = mean_ci_limits(alpha, ci=ci, w=w, d=d, axis=axis)
+        # Compute the confidence arc in the same axial period as the mean
+        # direction, so that the mean and its limits describe one and the
+        # same axis. Without this, the limits would be derived from the raw
+        # circle, where opposite clusters of axial data cancel out and appear
+        # unconcentrated even though the axes themselves are highly
+        # concentrated.
+        t = mean_ci_limits(alpha,
+                           ci=ci,
+                           w=w,
+                           d=d,
+                           axis=axis,
+                           axial_correction=axial_correction)
         return mu, CI(mu - t, mu + t)
 
 
-def mean_ci_limits(alpha, ci=0.95, w=None, d=None, axis=None):
+def mean_ci_limits(alpha, ci=0.95, w=None, d=None, axis=None,
+                   axial_correction=1):
     """
     Computes the confidence limits on the mean for circular data.
 
@@ -247,12 +264,24 @@ def mean_ci_limits(alpha, ci=0.95, w=None, d=None, axis=None):
               estimation of r, in radians (!)
     :param axis: compute along this dimension, default is None
                  (across all dimensions)
+    :param axial_correction: axial correction (2,3,4,...), default is 1.
+                 If larger than one, the limits are computed on the
+                 p-fold axial scale and expressed again in the units of the
+                 original angles.
 
     :return: confidence limit width d; mean +- d yields upper/lower
              (1-xi)% confidence limit
 
     References: [Fisher1995]_, [Jammalamadaka2001]_, [Zar2009]_
     """
+
+    if axial_correction > 1:
+        # Work on the axial (p-fold) scale as well, so that the confidence
+        # arc matches the period used by the mean direction. The result is
+        # mapped back to the units of the original angles below.
+        alpha = np.asarray(alpha) * axial_correction
+        if d is not None:
+            d = d * axial_correction
 
     if w is None:
         w = np.ones_like(alpha)
@@ -279,7 +308,7 @@ def mean_ci_limits(alpha, ci=0.95, w=None, d=None, axis=None):
         raise UserWarning("""Requirements for confidence levels not met:
                 CI limits require a certain concentration of the data around the mean""")
 
-    return np.squeeze(np.arccos(t / R))
+    return np.squeeze(np.arccos(t / R)) / axial_correction
 
 
 @bootstrap(1, 'linear')
