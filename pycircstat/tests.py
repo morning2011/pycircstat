@@ -2,7 +2,9 @@
 Statistical tests
 """
 from __future__ import absolute_import, division
+import math
 import warnings
+from fractions import Fraction
 from nose.tools import nottest
 
 import numpy as np
@@ -15,8 +17,79 @@ import pandas as pd
 from pycircstat.data import load_kuiper_table
 from scipy import special
 
+# ---------------------------------------------------------------------------
+# Exact discrete-null calibration of the Rayleigh statistic
+# ---------------------------------------------------------------------------
+
+# The exact enumeration below is only intended for small categorical
+# experiments: at most 4 support directions and 12 observations, for which
+# the number of count compositions is at most C(12 + 4 - 1, 4 - 1) = 455.
+DISCRETE_RAYLEIGH_MAX_DIRECTIONS = 4
+DISCRETE_RAYLEIGH_MAX_OBSERVATIONS = 12
+# Radians of slack when deciding whether an observed angle coincides with a
+# specified discrete direction.  This only absorbs floating-point conversion
+# noise (a few ulps); genuinely off-support readings are rejected.
+DISCRETE_RAYLEIGH_MATCH_TOL = 1e-9
+# Absolute slack on the z statistic when comparing enumerated states with the
+# observed statistic.  z lives on [0, n] with n <= 12 and its float64
+# evaluation carries only ~1e-15 rounding, so this tolerance merely treats
+# mathematically tied Rayleigh values (e.g. every all-one-category outcome
+# has z = n) as "not smaller".  It is orders of magnitude below the gap
+# between distinct statistic levels for the supported small domains.
+DISCRETE_RAYLEIGH_Z_EPS = 1e-12
+
+
+class DiscreteRayleighError(ValueError):
+    """
+    Raised when an exact discrete-null Rayleigh calibration is not defined
+    for the supplied specification or observations.
+
+    It is a :class:`ValueError` so that callers catching ``ValueError``
+    (for example ``pytest.raises(ValueError)``) handle it as a normal
+    invalid-argument error.
+    """
+
+
+class RayleighDiscreteResult(float):
+    """Result of :func:`rayleigh_discrete`.
+
+    The object *is* the exact tail p-value (a :class:`float`, so it can be
+    compared directly with ``assert_allclose`` or serialized as a number),
+    while additionally supporting the conventional Rayleigh return contract
+    ``pval, z = rayleigh_discrete(...)`` and ``result[0]``/``result[1]``.
+    The observed z statistic and category counts are available as
+    attributes ``z``, ``pvalue`` and ``counts``.
+    """
+
+    def __new__(cls, pvalue, z, counts=None):
+        obj = float.__new__(cls, pvalue)
+        obj.pvalue = float(pvalue)
+        obj.z = float(z)
+        obj.counts = None if counts is None else tuple(int(c) for c in counts)
+        return obj
+
+    def __iter__(self):
+        yield float(self)
+        yield self.z
+
+    def __getitem__(self, index):
+        if index == 0:
+            return float(self)
+        if index == 1:
+            return self.z
+        raise IndexError("RayleighDiscreteResult only contains (pvalue, z).")
+
+    def __repr__(self):
+        return "RayleighDiscreteResult(pvalue=%.17g, z=%.17g)" % (
+            float(self), self.z)
+
+
 @swap2zeroaxis(['alpha', 'w'], [0, 1])
-def rayleigh(alpha, w=None, d=None, axis=None):
+def rayleigh(alpha, w=None, d=None, axis=None,
+             directions=None, probabilities=None,
+             null_directions=None, null_probabilities=None,
+             discrete_null=None, null=None, discrete=None,
+             match_tol=DISCRETE_RAYLEIGH_MATCH_TOL):
     """
     Computes Rayleigh test for non-uniformity of circular data.
 
@@ -33,8 +106,34 @@ def rayleigh(alpha, w=None, d=None, axis=None):
                   estimation of r
     :param axis:  compute along this dimension, default is None
                   if axis=None, array is raveled
-    :return pval: two-tailed p-value
-    :return z:    value of the z-statistic
+    :param directions: optional discrete null support: the known directions
+                  (angles in radian) of the instrument/sensor.  When given
+                  together with ``probabilities`` the continuous uniform
+                  approximation is replaced by the exact discrete-null
+                  calibration (see :func:`rayleigh_discrete`).  At most
+                  ``DISCRETE_RAYLEIGH_MAX_DIRECTIONS`` (4) directions and
+                  ``DISCRETE_RAYLEIGH_MAX_OBSERVATIONS`` (12) observations
+                  are supported.
+    :param probabilities: occurrence probability of each entry of
+                  ``directions``; must have the same length and be
+                  non-negative (the vector is normalized internally).
+    :param null_directions: alias for ``directions``.
+    :param null_probabilities: alias for ``probabilities``.
+    :param discrete_null: alternative way to supply the discrete null as a
+                  ``(directions, probabilities)`` tuple or as a dict with
+                  ``'directions'``/``'probabilities'`` keys (also accepts
+                  ``'theta'``/``'angles'`` and ``'probs'``/``'p'``).
+                  Explicit ``directions``/``probabilities`` keyword arguments
+                  take precedence.  ``null`` and ``discrete`` are additional
+                  aliases for ``discrete_null``.
+    :param match_tol: maximum circular distance (rad) between an observed
+                  angle and a specified direction for the observation to be
+                  considered a reading of that direction.
+    :return pval: two-tailed p-value.  In continuous mode this is the
+                  Zar approximation to the uniform Rayleigh tail; in
+                  discrete mode it is the exact multinomial tail
+                  ``P_{H0}(Z >= Z_obs)``.
+    :return z:    value of the z-statistic ``Z = R**2 / n``
 
     References: [Fisher1995]_, [Jammalamadaka2001]_, [Zar2009]_
     """
@@ -46,6 +145,27 @@ def rayleigh(alpha, w=None, d=None, axis=None):
         w = np.ones_like(alpha)
 
     assert w.shape == alpha.shape, "Dimensions of alpha and w must match"
+
+    if discrete_null is None and null is not None:
+        discrete_null = null
+    if discrete_null is None and discrete is not None:
+        discrete_null = discrete
+
+    dirs, probs = _resolve_discrete_null(
+        directions, probabilities, null_directions, null_probabilities,
+        discrete_null)
+    if dirs is not None:
+        # Exact calibration against the supplied discrete categorical null.
+        # ``w`` carries incidence multiplicities for binned readings.
+        # Return the plain ``(pval, z)`` contract of :func:`rayleigh` (the
+        # standalone :func:`rayleigh_discrete` additionally returns a
+        # float-compatible result object).
+        discrete_result = rayleigh_discrete(
+            alpha, dirs, probs, weights=w, match_tol=match_tol)
+        # numpy scalars keep the swap2zeroaxis output reshaping working when
+        # an explicit axis is supplied (the continuous path returns the same
+        # scalar types).
+        return np.float64(discrete_result), np.float64(discrete_result.z)
 
     r = descriptive.resultant_vector_length(alpha, w=w, d=d, axis=axis)
     n = np.sum(w, axis=axis)
@@ -60,6 +180,361 @@ def rayleigh(alpha, w=None, d=None, axis=None):
     pval = np.exp(np.sqrt(1 + 4 * n + 4 * (n ** 2 - R ** 2)) - (1 + 2 * n))
 
     return pval, z
+
+
+def _resolve_discrete_null(directions, probabilities,
+                           null_directions, null_probabilities,
+                           discrete_null):
+    """Resolve the various ways a discrete null can be supplied.
+
+    Returns ``(None, None)`` when no discrete null was requested so that
+    :func:`rayleigh` transparently keeps its original continuous mode.
+    """
+    dirs = directions if directions is not None else null_directions
+    probs = probabilities if probabilities is not None else null_probabilities
+
+    if discrete_null is not None:
+        if isinstance(discrete_null, dict):
+            dn = (discrete_null.get('directions')
+                  if discrete_null.get('directions') is not None
+                  else discrete_null.get('theta')
+                  if discrete_null.get('theta') is not None
+                  else discrete_null.get('angles'))
+            dp = (discrete_null.get('probabilities')
+                  if discrete_null.get('probabilities') is not None
+                  else discrete_null.get('probs')
+                  if discrete_null.get('probs') is not None
+                  else discrete_null.get('p'))
+        else:
+            try:
+                dn, dp = discrete_null
+            except (TypeError, ValueError) as exc:
+                raise DiscreteRayleighError(
+                    "discrete_null must be a (directions, probabilities) "
+                    "pair or a dict with direction/probability entries.") \
+                    from exc
+        if dirs is None:
+            dirs = dn
+        if probs is None:
+            probs = dp
+
+    if dirs is None and probs is None:
+        return None, None
+    if dirs is None or probs is None:
+        raise DiscreteRayleighError(
+            "A discrete null hypothesis needs both the direction set and its "
+            "probabilities; got directions=%r, probabilities=%r."
+            % (dirs, probs))
+    return dirs, probs
+
+
+def _compositions(n, k):
+    """Yield all weak compositions of ``n`` into ``k`` non-negative counts.
+
+    Each composition is a tuple ``(c_0, ..., c_{k-1})`` with
+    ``sum(c_j) == n``.  For ``n <= 12`` and ``k <= 4`` there are at most
+    455 such tuples.
+    """
+    n = int(n)
+    k = int(k)
+    if k <= 1:
+        yield (n,)
+        return
+    for first in range(n + 1):
+        for rest in _compositions(n - first, k - 1):
+            yield (first,) + rest
+
+
+def _circular_distance(a, b):
+    """Shortest absolute angular distance between angles ``a`` and ``b``."""
+    return np.abs(np.angle(np.exp(1j * (np.asarray(a, dtype=float) -
+                                         np.asarray(b, dtype=float)))))
+
+
+def _validate_discrete_null(directions, probabilities):
+    """Validate the discrete support and return ``(theta, frac_probs)``.
+
+    ``theta`` is a float64 array of direction angles in radians.
+    ``frac_probs`` is a list of :class:`fractions.Fraction` giving the
+    probabilities normalized exactly from the supplied numeric values, so
+    that multinomial weights can be accumulated without rounding.
+    """
+    theta = np.asarray(directions, dtype=float).ravel()
+    raw_probs = np.asarray(probabilities, dtype=float).ravel()
+
+    if theta.size == 0:
+        raise DiscreteRayleighError(
+            "The discrete null direction set must contain at least one "
+            "direction.")
+    if theta.size > DISCRETE_RAYLEIGH_MAX_DIRECTIONS:
+        raise DiscreteRayleighError(
+            "Exact discrete Rayleigh calibration supports at most %d "
+            "directions, but %d directions were supplied."
+            % (DISCRETE_RAYLEIGH_MAX_DIRECTIONS, theta.size))
+    if raw_probs.shape != theta.shape:
+        raise DiscreteRayleighError(
+            "directions and probabilities must have the same length; got %d "
+            "directions and %d probabilities."
+            % (theta.size, raw_probs.size))
+    if not (np.all(np.isfinite(theta)) and np.all(np.isfinite(raw_probs))):
+        raise DiscreteRayleighError(
+            "Direction angles and probabilities must be finite numbers.")
+    if np.any(raw_probs < 0.0):
+        raise DiscreteRayleighError(
+            "Discrete null probabilities must be non-negative; got %r."
+            % (raw_probs,))
+    total = float(raw_probs.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        raise DiscreteRayleighError(
+            "Discrete null probabilities must have a positive sum.")
+
+    # Normalize in exact rational arithmetic.  Float probabilities such as
+    # 0.1 + 0.2 + 0.3 + 0.4 do not sum to exactly 1 in binary floating point.
+    frac_probs = [Fraction(float(p)) for p in raw_probs]
+    prob_sum = sum(frac_probs, Fraction(0, 1))
+    frac_probs = [p / prob_sum for p in frac_probs]
+    return theta, frac_probs
+
+
+def _match_discrete_counts(alpha, theta, match_tol, weights=None):
+    """Map observed angles to the nearest supported direction.
+
+    Returns ``(counts, n)`` where ``counts`` is a tuple of integer
+    multiplicities aligned with ``theta`` and ``n`` is the total number of
+    observations.  Any observation farther than ``match_tol`` from every
+    supported direction is a forbidden event under the discrete null and
+    raises :class:`DiscreteRayleighError`.
+    """
+    angles = np.asarray(alpha, dtype=float).ravel()
+    if angles.size == 0:
+        raise DiscreteRayleighError(
+            "Rayleigh calibration requires at least one observation.")
+    if not np.all(np.isfinite(angles)):
+        raise DiscreteRayleighError("Observed angles must be finite.")
+
+    if weights is None:
+        mult = np.ones(angles.shape, dtype=float)
+    else:
+        mult = np.asarray(weights, dtype=float).ravel()
+        if mult.shape != angles.shape:
+            raise DiscreteRayleighError(
+                "alpha and weights must have the same shape.")
+        if not np.all(np.isfinite(mult)) or np.any(mult < 0.0):
+            raise DiscreteRayleighError(
+                "Weights/incidences must be finite and non-negative.")
+        if not np.allclose(mult, np.round(mult), atol=1e-12):
+            raise DiscreteRayleighError(
+                "Discrete Rayleigh calibration requires integer observation "
+                "counts/incidences; got fractional weights %r." % (mult,))
+        mult = np.round(mult).astype(int)
+
+    counts = [0] * theta.size
+    for x, wi in zip(angles, mult):
+        distances = _circular_distance(float(x), theta)
+        j = int(np.argmin(distances))
+        nearest = float(distances[j])
+        if nearest > match_tol:
+            raise DiscreteRayleighError(
+                "Observed angle %.12g rad is not a reading of any specified "
+                "discrete direction %s (nearest circular distance %.6g rad "
+                "> match_tol=%g rad). Observations outside the supplied "
+                "direction set are forbidden under the discrete null; "
+                "refuse to silently snap them to a category."
+                % (float(x), np.array2string(theta, precision=6),
+                   nearest, match_tol))
+        counts[j] += int(wi)
+
+    n = int(sum(counts))
+    if n < 1:
+        raise DiscreteRayleighError("Total number of observations must be >= 1.")
+    if n > DISCRETE_RAYLEIGH_MAX_OBSERVATIONS:
+        raise DiscreteRayleighError(
+            "Exact discrete Rayleigh calibration supports at most %d "
+            "observations, but the data contain %d."
+            % (DISCRETE_RAYLEIGH_MAX_OBSERVATIONS, n))
+    return tuple(counts), n
+
+
+def _rayleigh_z_counts(counts, theta):
+    """Rayleigh z statistic ``Z = |sum_j c_j exp(i theta_j)|**2 / n``."""
+    resultant = 0j
+    n = 0
+    for c, t in zip(counts, theta):
+        if c:
+            resultant += float(c) * np.exp(1j * float(t))
+            n += int(c)
+    return float((resultant.real ** 2 + resultant.imag ** 2) / n)
+
+
+def _rayleigh_z_angles(alpha, weights=None):
+    """Rayleigh z statistic of raw (possibly weighted) angle observations."""
+    angles = np.asarray(alpha, dtype=float).ravel()
+    if weights is None:
+        w = np.ones_like(angles)
+    else:
+        w = np.asarray(weights, dtype=float).ravel()
+    resultant = np.sum(w * np.exp(1j * angles))
+    n = float(np.sum(w))
+    return float((resultant.real ** 2 + resultant.imag ** 2) / n)
+
+
+def _discrete_rayleigh_states(theta, frac_probs, n):
+    """Enumerate every count composition with its z and exact multinomial mass.
+
+    Yields ``(counts, z, probability_fraction)`` in star-and-bars order.
+    """
+    k = theta.size
+    n_fact = math.factorial(n)
+    for counts in _compositions(n, k):
+        z = _rayleigh_z_counts(counts, theta)
+        multinomial = Fraction(n_fact)
+        for c in counts:
+            multinomial /= Fraction(math.factorial(c))
+        mass = multinomial
+        for c, p in zip(counts, frac_probs):
+            if c:
+                mass *= p ** c
+        yield counts, z, mass
+
+
+def rayleigh_discrete(alpha=None, directions=None, probabilities=None, *,
+                      probs=None, counts=None, weights=None,
+                      match_tol=DISCRETE_RAYLEIGH_MATCH_TOL):
+    """
+    Exact Rayleigh-test calibration under a discrete categorical null.
+
+    Instead of the continuous uniform circle approximation, the null
+    distribution is the multinomial distribution induced by a finite set of
+    known instrument directions ``directions`` with occurrence probabilities
+    ``probabilities``.  Every possible count vector
+    ``(c_0, ..., c_{k-1})`` with ``sum c_j = n`` is enumerated and weighted
+    by its exact multinomial probability.  The returned p-value is the exact
+    upper tail of the Rayleigh statistic
+
+    .. math::
+        Z = \\frac{\\left|\\sum_{j=1}^{k} c_j e^{i\\theta_j}\\right|^2}{n}
+
+    at or above the statistic of the observed sample (the observed count
+    vector is always included in the tail, i.e. the comparison is
+    ``Z >= Z_obs``).
+
+    The enumeration is exact apart from floating-point evaluation of the
+    trigonometric statistic and the final conversion of the rational tail
+    mass to float; for the supported domain (``k <= 4``, ``n <= 12``) the
+    absolute error of the returned p-value is far below ``1e-12``.
+
+    Invariance:
+
+    * rotating every direction and every observed angle by the same common
+      angle leaves all Rayleigh lengths and hence the tail probability
+      unchanged;
+    * permuting the category order (directions and probabilities together)
+      only relabels the enumerated states and leaves the probability
+      unchanged.
+
+    :param alpha: observed angles in radians.  Each entry is one reading and
+                  must coincide (within ``match_tol``) with one of
+                  ``directions``; an off-support reading is a forbidden
+                  event and raises :class:`DiscreteRayleighError`.  Ignored
+                  when ``counts`` is supplied.
+    :param directions: sequence of the ``k`` known discrete directions in
+                  radians (``1 <= k <= 4``); they need not be equally
+                  spaced.
+    :param probabilities: sequence of the ``k`` occurrence probabilities
+                  aligned with ``directions``; non-negative and with
+                  positive sum (normalized internally).  ``probs`` is an
+                  alias.
+    :param counts: optional explicit observed category counts, one integer
+                  per direction, summing to ``n <= 12``.  Use this instead
+                  of ``alpha`` when the data are already summarized as
+                  counts.
+    :param weights: optional integer incidence multiplicities aligned with
+                  ``alpha`` (binned readings); defaults to one per angle.
+    :param match_tol: maximum circular distance in radians used to assign an
+                  observed angle to a direction.
+    :return: a :class:`RayleighDiscreteResult`, which is the exact tail
+                  p-value as a ``float`` and also unpacks/indexes as the
+                  conventional ``(pval, z)`` pair (same convention as
+                  :func:`rayleigh`).  The observed z statistic is available
+                  as ``result.z``.
+    :raises DiscreteRayleighError: if the specification or observations are
+                  outside the supported domain or contain forbidden events.
+
+    See also :func:`rayleigh` with ``directions``/``probabilities`` for the
+    integrated entry point, and :func:`rayleigh_discrete_pvalue` for the
+    p-value alone.
+    """
+    if probabilities is None and probs is not None:
+        probabilities = probs
+    theta, frac_probs = _validate_discrete_null(directions, probabilities)
+    k = theta.size
+
+    if counts is not None:
+        if alpha is not None:
+            raise DiscreteRayleighError(
+                "Pass either observed angles 'alpha' or explicit 'counts', "
+                "not both.")
+        count_tuple = tuple(int(c) for c in np.asarray(counts).ravel())
+        if len(count_tuple) != k:
+            raise DiscreteRayleighError(
+                "counts must contain one integer per direction (length %d); "
+                "got length %d." % (k, len(count_tuple)))
+        if any(c < 0 for c in count_tuple):
+            raise DiscreteRayleighError("Category counts must be non-negative.")
+        n_obs = sum(count_tuple)
+        if n_obs < 1:
+            raise DiscreteRayleighError("Total observation count must be >= 1.")
+        if n_obs > DISCRETE_RAYLEIGH_MAX_OBSERVATIONS:
+            raise DiscreteRayleighError(
+                "Exact discrete Rayleigh calibration supports at most %d "
+                "observations, but counts sum to %d."
+                % (DISCRETE_RAYLEIGH_MAX_OBSERVATIONS, n_obs))
+        c_obs = count_tuple
+        z_obs = _rayleigh_z_counts(c_obs, theta)
+    else:
+        if alpha is None:
+            raise DiscreteRayleighError(
+                "Provide either observed angles 'alpha' or explicit "
+                "'counts' for the discrete Rayleigh calibration.")
+        c_obs, n_obs = _match_discrete_counts(
+            alpha, theta, match_tol, weights=weights)
+        z_obs = _rayleigh_z_angles(alpha, weights=weights)
+
+    tail_mass = Fraction(0, 1)
+    for counts_state, z_state, mass in _discrete_rayleigh_states(
+            theta, frac_probs, n_obs):
+        # ``>=`` implements "statistic not smaller than the observed one".
+        # The tiny epsilon absorbs float64 evaluation noise so that exact
+        # ties (same Rayleigh length, e.g. all observations in one category)
+        # are all included; the observed composition is additionally forced
+        # in so the observed outcome can never be dropped by rounding.
+        if (z_state >= z_obs - DISCRETE_RAYLEIGH_Z_EPS
+                or counts_state == c_obs):
+            tail_mass += mass
+
+    pval = float(tail_mass)
+    # The exact mass lies in [0, 1]; guard the final float conversion only.
+    if pval < 0.0:
+        pval = 0.0
+    elif pval > 1.0:
+        pval = 1.0
+    return RayleighDiscreteResult(pval, z_obs, counts=c_obs)
+
+
+def rayleigh_discrete_pvalue(alpha=None, directions=None, probabilities=None,
+                             **kwargs):
+    """Return only the exact discrete-null Rayleigh tail probability.
+
+    This is the scalar-returning convenience wrapper around
+    :func:`rayleigh_discrete`; all keyword arguments are forwarded.
+    """
+    pval, _z = rayleigh_discrete(alpha, directions, probabilities, **kwargs)
+    return float(pval)
+
+
+# Descriptive alias for callers that think of the procedure as an exact
+# (enumerative) Rayleigh test under a discrete null.
+rayleigh_exact = rayleigh_discrete
 
 
 @swap2zeroaxis(['alpha', 'w'], [0, 1])
