@@ -193,6 +193,55 @@ def pairwise_cdiff(alpha, beta=None):
     return center_angle(alpha[reshaper_alpha] - beta[reshaper_beta])
 
 
+#: Magnitude of the normalized weighted resultant at or below which the
+#: mean direction is treated as *unidentifiable*.
+#:
+#: Observations that are symmetric around the circle cancel exactly in
+#: exact arithmetic, so their resultant is zero and no unique mean
+#: orientation exists (e.g. antipodal or regularly spaced symmetric
+#: samples).  In floating point such a resultant is only a round-off
+#: residual of the order of machine epsilon: across rotations, proportional
+#: weight scaling, unequal but symmetric weights and sample sizes up to
+#: 10**5 the residual stays below roughly 1e-15.  This threshold lies far
+#: above that residual floor (so rotated or rescaled degenerate groups are
+#: always recognized) but far below any resultant that can still carry a
+#: direction to an angular accuracy of 1e-8 rad (so weak but resolved
+#: vectors keep their orientation).
+ZERO_RESULTANT_TOL = 1e-12
+
+
+def _degenerate_resultant_mask(r):
+    """
+    Per-element mask of resultants whose mean direction is not identifiable.
+
+    ``r`` is the magnitude of a (possibly multi-dimensional) normalized
+    weighted resultant along the reduction axis.  A group is degenerate when
+    its resultant is at the floating-point zero floor, see
+    :data:`ZERO_RESULTANT_TOL`.  The criterion only depends on the normalized
+    resultant length and is therefore invariant to proportional rescaling of
+    the weights and to rotation of all angles.
+    """
+    return r <= ZERO_RESULTANT_TOL
+
+
+def _direction_from_resultant(cmean, axial_correction=1):
+    """
+    Return the mean direction encoded by a complex resultant.
+
+    For degenerate resultants (see :func:`_degenerate_resultant_mask`) the
+    direction is not identifiable and ``NaN`` is returned instead of an
+    arbitrary angle determined by round-off residuals.  The output shape
+    matches ``cmean`` (a scalar result stays a scalar).
+    """
+    mu = np.angle(cmean) / axial_correction
+    degenerate = _degenerate_resultant_mask(np.abs(cmean))
+
+    if np.ndim(mu) == 0:
+        return np.nan if bool(degenerate) else mu
+
+    return np.where(degenerate, np.nan, mu)
+
+
 @mod2pi
 def mean(alpha, w=None, ci=None, d=None, axis=None, axial_correction=1):
     """
@@ -209,7 +258,15 @@ def mean(alpha, w=None, ci=None, d=None, axis=None, axial_correction=1):
                  (across all dimensions)
     :param axial_correction: axial correction (2,3,4,...), default is 1
     :return: circular mean if ci=None, or circular mean as well as lower and
-             upper confidence interval limits
+             upper confidence interval limits.
+
+             For observations whose weighted resultant vanishes at the
+             numerical zero floor (symmetric/degenerate data with no unique
+             mean orientation), the mean direction is not identifiable and
+             ``NaN`` is returned for the corresponding group(s);
+             :func:`resultant_vector_length` reports a length of ``0`` for
+             exactly the same groups.  Weak but resolved resultants still
+             yield their direction.
 
     Example:   ### TODO: fix this example. Imports are not clear ###
 
@@ -224,7 +281,7 @@ def mean(alpha, w=None, ci=None, d=None, axis=None, axial_correction=1):
                           axis=axis,
                           axial_correction=axial_correction)
 
-    mu = np.angle(cmean) / axial_correction
+    mu = _direction_from_resultant(cmean, axial_correction)
 
     if ci is None:
         return mu
@@ -315,8 +372,17 @@ def resultant_vector_length(alpha, w=None, d=None, axis=None,
     cmean = _complex_mean(alpha, w=w, axis=axis,
                           axial_correction=axial_correction)
 
-    # obtain length
+    # obtain length.  Use the same identifiability criterion as mean():
+    # a resultant at the numerical zero floor corresponds to symmetric
+    # observations with no identifiable direction, so report its length as
+    # exactly zero instead of the rotation-dependent round-off residual.
     r = np.abs(cmean)
+    degenerate = _degenerate_resultant_mask(r)
+    if np.ndim(r) == 0:
+        if bool(degenerate):
+            r = np.float64(0.0)
+    else:
+        r = np.where(degenerate, 0.0, r)
 
     # for data with known spacing, apply correction factor to correct for bias
     # in the estimation of r (see Zar, p. 601, equ. 26.16)
