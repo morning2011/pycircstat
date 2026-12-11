@@ -388,26 +388,46 @@ def percentile(alpha, q, q0, axis=None, ci=None, bootstrap_iter=None):
     :return: percentiles
 
     """
+    # q0 is the value of the 0 percentile.  It may be a single orientation
+    # shared by all channels (a scalar, e.g. a plain Python float) or one
+    # orientation per channel (an array whose shape matches alpha with the
+    # statistical axis removed).
+    q0 = np.asarray(q0)
+
     if axis is None:
         alpha = (alpha.ravel() - q0) % (2 * np.pi)
+        q0_add = q0
     else:
-        if len(q0.shape) == len(alpha.shape) - 1:
+        if q0.ndim == 0:
+            # Single reference orientation shared by all channels; numpy's
+            # broadcasting takes care of the shift.
+            q0_shift = q0
+            q0_add = q0
+        elif q0.ndim == alpha.ndim - 1:
             reshaper = tuple(slice(None, None) if i != axis else np.newaxis
-                             for i in range(len(alpha.shape)))
-            q0 = q0[reshaper]
-        elif not len(q0.shape) == len(alpha.shape):
+                             for i in range(alpha.ndim))
+            q0_shift = q0[reshaper]
+            selector = tuple(slice(None) if i != axis else 0
+                             for i in range(alpha.ndim))
+            q0_add = q0_shift[selector]
+        elif q0.ndim == alpha.ndim:
+            # Legacy form: q0 already carries the statistical axis.
+            q0_shift = q0
+            selector = tuple(slice(None) if i != axis else 0
+                             for i in range(alpha.ndim))
+            q0_add = q0[selector]
+        else:
             raise ValueError("Dimensions of start and alpha are inconsistent!")
 
-        alpha = (alpha - q0) % (2 * np.pi)
+        alpha = (alpha - q0_shift) % (2 * np.pi)
 
-    ret = []
-    if axis is not None:
-        selector = tuple(slice(None) if i != axis else 0
-                         for i in range(len(alpha.shape)))
-        q0 = q0[selector]
-
-    for qq in np.atleast_1d(q):
-        ret.append(np.percentile(alpha, qq, axis=axis) + q0)
+    # Percentile the shifted samples for all requested quantiles at once.  This
+    # is equivalent to looping over q (same partition-based results) but avoids
+    # Python overhead for large numbers of quantiles.  ``alpha`` is already a
+    # private temporary, so it can be partitioned in place without touching
+    # the caller's data.
+    ret = np.percentile(alpha, np.atleast_1d(q), axis=axis,
+                        overwrite_input=True) + q0_add
 
     if not hasattr(q, "__iter__"):  # if q is not some sort of list, array, etc
         return np.asarray(ret).squeeze()

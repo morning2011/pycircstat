@@ -138,6 +138,43 @@ def test_percentile_2q():
                     % (2 * np.pi), atol=0.001, rtol=0.001)
 
 
+def test_percentile_multichannel_shared_q0():
+    """A plain scalar reference orientation must work for multichannel data."""
+    rng = np.random.RandomState(42)
+    alpha = rng.uniform(0, 2 * np.pi, (500, 4))
+    orig = alpha.copy()
+    q = [5, 50, 95]
+    q0 = 1.2345
+
+    r = pycircstat.percentile(alpha, q, q0=q0, axis=0)
+    assert_equal(r.shape, (3, 4))
+    # each channel matches an independent query of the same observations
+    for c in range(alpha.shape[1]):
+        rc = pycircstat.percentile(alpha[:, c], q, q0=q0, axis=0)
+        assert_allclose(r[:, c], rc)
+    # input is not modified in place
+    assert_allclose(alpha, orig)
+
+
+def test_percentile_multichannel_perchannel_q0():
+    """One reference orientation per channel; channels stay independent."""
+    rng = np.random.RandomState(1)
+    alpha = rng.uniform(0, 2 * np.pi, (400, 3))
+    q = [10, 50, 90]
+    q0 = rng.uniform(0, 2 * np.pi, 3)
+
+    r = pycircstat.percentile(alpha, q, q0=q0, axis=0)
+    assert_equal(r.shape, (3, 3))
+    for c in range(alpha.shape[1]):
+        rc = pycircstat.percentile(alpha[:, c], q, q0=q0[c], axis=0)
+        assert_allclose(r[:, c], rc)
+
+    # rotating data and reference by the same angle rotates the result
+    rot = 0.777
+    r_rot = pycircstat.percentile(alpha + rot, q, q0=q0 + rot, axis=0)
+    assert_allclose(r_rot, (r + rot) % (2 * np.pi))
+
+
 def test_percentile_2d():
     alpha = np.linspace(0, 2 * np.pi, int(1. / 0.0001))[None, :] * np.ones((2, 1))
     s = np.random.rand(2) * 2 * np.pi
